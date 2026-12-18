@@ -64,7 +64,7 @@ export type OnStartHooksResult = {
     [K in keyof BaseDeps]: K extends keyof OnInitResults ? OnInitResults[K] : never
 }
 
-export type InitOrder = 0 | 1 | 2 | 3 | 4
+export type InitOrder = 0 | 1 | 2 | 3 | 4 | 5
 
 type Max<N extends number, T extends 1[] = []> = {
     b: T['length']

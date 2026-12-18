@@ -3,7 +3,8 @@ import type { Class } from 'type-fest'
 
 import { MetricsService } from '@diia-inhouse/diia-metrics'
 import { EnvService } from '@diia-inhouse/env'
-import { OnBeforeApplicationShutdown, OnDestroy, OnRegistrationsFinished } from '@diia-inhouse/types'
+import { HealthCheck } from '@diia-inhouse/healthcheck'
+import { OnApplicationReady, OnBeforeApplicationShutdown, OnDestroy, OnRegistrationsFinished } from '@diia-inhouse/types'
 import { guards } from '@diia-inhouse/utils'
 
 import { GrpcService } from './grpc/index.js'
@@ -21,6 +22,10 @@ import MoleculerService from './moleculer/moleculerWrapper.js'
 
 export abstract class ApplicationHooks<TContext extends ServiceContext> {
     private syncCommunicationClasses = [MoleculerService, GrpcService]
+
+    private isStopping = false
+
+    private onApplicationReadyPhase?: Promise<unknown>
 
     abstract container?: AwilixContainer<DepsType<TContext>>
 
@@ -41,11 +46,17 @@ export abstract class ApplicationHooks<TContext extends ServiceContext> {
             OnInitInstance<TContext>[],
             OnInitInstance<TContext>[],
             OnInitInstance<TContext>[],
-        ] = [[], [], [], [], []]
+            OnInitInstance<TContext>[],
+        ] = [[], [], [], [], [], []]
+        const onApplicationReadyInstances: OnApplicationReady[] = []
         for (const name of registeredObjects) {
             const instance = this.container.resolve(name)
             if (guards.hasOnRegistrationsFinishedHook(instance)) {
                 onRegistrationsFinishedHooks.push(instance)
+            }
+
+            if (guards.hasOnApplicationReadyHook(instance)) {
+                onApplicationReadyInstances.push(instance)
             }
 
             if (guards.hasOnInitHook(instance)) {
@@ -78,6 +89,27 @@ export abstract class ApplicationHooks<TContext extends ServiceContext> {
             )
         }
 
+        if (this.isStopping) {
+            logger.info('[onApplicationReady] Skipped: shutdown in progress')
+
+            return result as OnStartHooksResult
+        }
+
+        const readyPhase = Promise.allSettled(
+            onApplicationReadyInstances.map(async (instance) => {
+                await instance.onApplicationReady()
+                logger.info(`[onApplicationReady] Finished ${instance.constructor.name}`)
+            }),
+        )
+
+        this.onApplicationReadyPhase = readyPhase
+
+        // oxlint-disable-next-line typescript/unbound-method
+        const failure = (await readyPhase).find(guards.isSettledError)
+        if (failure) {
+            throw failure.reason
+        }
+
         return result as OnStartHooksResult
     }
 
@@ -86,7 +118,11 @@ export abstract class ApplicationHooks<TContext extends ServiceContext> {
             throw new Error('Container should be initialized before stop hooks')
         }
 
+        this.isStopping = true
+
         const logger = this.container.resolve('logger')
+
+        await this.onApplicationReadyPhase
 
         const registeredInstances = Object.keys(this.container.registrations)
         const onDestroyHooksInOrder: OnDestroy[][] = []
@@ -105,6 +141,18 @@ export abstract class ApplicationHooks<TContext extends ServiceContext> {
             }
         }
 
+        const onBeforeAppShutdownTasks = onBeforeAppShutdownInstances.map(async (instance) => {
+            try {
+                await instance.onBeforeApplicationShutdown()
+                logger.info(`[onBeforeAppShutdown] Finished ${instance.constructor.name} destruction`)
+            } catch (err) {
+                logger.error(`[onBeforeAppShutdown] Failed ${instance.constructor.name} destruction`, { err })
+                throw err
+            }
+        })
+
+        const onBeforeAppShutdownErrors = await this.allSettledHookTasks(onBeforeAppShutdownTasks)
+
         const onDestroyErrors: Error[] = []
         for (const [order, instancesWithOnDestroyHook = []] of onDestroyHooksInOrder.entries()) {
             const onDestroyTasks = instancesWithOnDestroyHook.map(async (instance) => {
@@ -121,19 +169,8 @@ export abstract class ApplicationHooks<TContext extends ServiceContext> {
             onDestroyErrors.push(...errors)
         }
 
-        const onBeforeAppShutdownTasks = onBeforeAppShutdownInstances.map(async (instance) => {
-            try {
-                await instance.onBeforeApplicationShutdown()
-                logger.info(`[onBeforeAppShutdown] Finished ${instance.constructor.name} destruction`)
-            } catch (err) {
-                logger.error(`[onBeforeAppShutdown] Failed ${instance.constructor.name} destruction`, { err })
-                throw err
-            }
-        })
-
-        const onBeforeAppShutdownErrors = await this.allSettledHookTasks(onBeforeAppShutdownTasks)
         if (onDestroyErrors.length > 0 || onBeforeAppShutdownErrors.length > 0) {
-            throw new AggregateError(onDestroyErrors.concat(onBeforeAppShutdownErrors), 'Failed to stop service')
+            throw new AggregateError(onBeforeAppShutdownErrors.concat(onDestroyErrors), 'Failed to stop service')
         }
     }
 
@@ -157,24 +194,29 @@ export abstract class ApplicationHooks<TContext extends ServiceContext> {
             return 0
         }
 
-        if (instance.constructor.name === MetricsService.name) {
+        if (instance.constructor.name === MetricsService.name || instance.constructor.name === HealthCheck.name) {
             return 1
         }
 
-        if (this.syncCommunicationClasses.some((item) => instance.constructor.name === item.name)) {
-            return 3
+        const isAsyncCommunication = this.asyncCommunicationClasses.some((item) => instance.constructor.name === item.name)
+        if (isAsyncCommunication && guards.hasOnApplicationReadyHook(instance)) {
+            return 2
         }
 
-        if (this.asyncCommunicationClasses.some((item) => instance.constructor.name === item.name)) {
+        if (this.syncCommunicationClasses.some((item) => instance.constructor.name === item.name)) {
             return 4
         }
 
-        return 2
+        if (isAsyncCommunication) {
+            return 5
+        }
+
+        return 3
     }
 
     private getOnDestroyOrder(instance: OnDestroy): number {
         const onInitOrder = this.getOnInitOrder(instance)
-        const maxInitOrder: MaxInitOrder = 4
+        const maxInitOrder: MaxInitOrder = 5
 
         return Math.abs(onInitOrder - maxInitOrder)
     }

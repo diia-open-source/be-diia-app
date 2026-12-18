@@ -70,7 +70,10 @@ export async function getBaseDeps<TConfig extends BaseConfig = BaseConfig>(
         const { internal: internalQueueConfig, external: externalQueueConfig } = rabbit
         if (internalQueueConfig) {
             baseDeps.task = asClass(Task, {
-                injector: (c) => ({ queueProvider: c.resolve<QueueType>('queue').makeInternalRabbitMQProvider('task') }),
+                injector: (c) => ({
+                    queueProvider: c.resolve<QueueType>('queue').makeInternalRabbitMQProvider('task'),
+                    useApplicationHooks: true,
+                }),
             }).singleton()
 
             if (internalQueueConfig.scheduledTaskQueueName) {
@@ -78,6 +81,7 @@ export async function getBaseDeps<TConfig extends BaseConfig = BaseConfig>(
                     injector: (c) => ({
                         queueProvider: c.resolve<QueueType>('queue').makeInternalRabbitMQProvider('scheduledTask'),
                         queueName: internalQueueConfig.scheduledTaskQueueName,
+                        useApplicationHooks: true,
                     }),
                 }).singleton()
             }
@@ -86,13 +90,17 @@ export async function getBaseDeps<TConfig extends BaseConfig = BaseConfig>(
                 injector: (c) => ({
                     queueProvider: c.resolve<QueueType>('queue').makeInternalRabbitMQProvider('eventBus'),
                     queueName: internalQueueConfig.queueName,
+                    useApplicationHooks: true,
                 }),
             }).singleton()
         }
 
         if (externalQueueConfig) {
             baseDeps.externalEventBus = asClass(ExternalEventBus, {
-                injector: (c) => ({ queueProvider: c.resolve<QueueType>('queue').makeExternalRabbitMQProvider('externalEventBus') }),
+                injector: (c) => ({
+                    queueProvider: c.resolve<QueueType>('queue').makeExternalRabbitMQProvider('externalEventBus'),
+                    useApplicationHooks: true,
+                }),
             }).singleton()
             baseDeps.external = asClass(ExternalCommunicator).singleton()
         }
